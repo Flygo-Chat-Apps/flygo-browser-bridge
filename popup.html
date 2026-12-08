@@ -26,9 +26,10 @@
 
     <div class="card">
       <label for="name">Tên trình duyệt</label>
-      <input id="name" maxlength="60" spellcheck="false" autocomplete="off" placeholder="Đặt tên, vd Chrome văn phòng">
+      <input id="name" maxlength="60" spellcheck="false" autocomplete="off" placeholder="Tự đặt tên, gõ để đổi">
       <div class="tag" id="tag"></div>
-      <div class="nameHint hidden" id="nameHint">Gõ tên rồi nhấn Enter. Trong chat, agent gọi trình duyệt này bằng tag sinh từ tên.</div>
+      <div class="nameHint hidden" id="nameHint">Tên tự đặt. Gõ tên khác rồi nhấn Enter nếu muốn; xoá trống để quay về tên tự đặt.</div>
+      <button id="useEmail" class="link hidden">Dùng email Chrome làm tên</button>
     </div>
 
     <div class="card">

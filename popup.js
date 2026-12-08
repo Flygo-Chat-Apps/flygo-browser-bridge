@@ -14,7 +14,6 @@ function ago(ts) {
   return `${Math.round(s / 86400)} ngày trước`;
 }
 let editing = false;
-let focused = false;
 let last = null;
 
 function renderTag(s) {
@@ -55,10 +54,9 @@ function render(s) {
     + `<span class="pill${logOn ? ' live' : ''}">Log <b>${logOn ? (s.net.entries ?? 0) : 'tắt'}</b></span>`;
 
   if (!editing) $('name').value = s.name || '';
-  $('name').classList.toggle('need', !s.name && !editing);
   renderTag(s);
-  $('nameHint').classList.toggle('hidden', !!s.name);
-  if (!s.name && !focused) { focused = true; $('name').focus(); }
+  $('nameHint').classList.toggle('hidden', s.nameSource !== 'auto');
+  void showUseEmail(s);
 
   const label = { online: 'Trực tuyến', connecting: 'Đang nối', error: 'Lỗi', offline: 'Tạm ngắt' };
   $('srvCount').textContent = servers.length || '';
@@ -112,8 +110,20 @@ $('name').oninput = () => { if (last) renderTag(last); };
 $('name').onblur = async () => {
   editing = false;
   const name = $('name').value.trim();
-  if (!name || name === last?.name) return last && render(last);
+  // Trống: quay về tên tự đặt (chỉ khi đang dùng tên tự gõ). Không bắt buộc đặt tên.
+  if (name === last?.name || (!name && last?.nameSource !== 'user')) return last && render(last);
   render(await ask({ type: 'rename', name }));
+};
+// Email Chrome là quyền tuỳ chọn (không làm Chrome hỏi lại quyền khi cập nhật): chỉ xin khi người dùng bấm.
+async function showUseEmail(s) {
+  let has = true;
+  try { has = await chrome.permissions.contains({ permissions: ['identity.email'] }); } catch {}
+  $('useEmail').classList.toggle('hidden', has || s.nameSource !== 'auto' || String(s.name || '').includes('@'));
+}
+$('useEmail').onclick = async () => {
+  let ok = false;
+  try { ok = await chrome.permissions.request({ permissions: ['identity.email'] }); } catch {}
+  if (ok) render(await ask({ type: 'refresh_name' }));
 };
 $('name').onkeydown = (e) => { if (e.key === 'Enter') e.target.blur(); };
 $('doLogin').onclick = async () => {

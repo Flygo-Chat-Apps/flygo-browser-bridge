@@ -8,6 +8,7 @@
 import { Net, ensureOffscreen } from './net.js';
 import { DECLARED_TOOLS, NET_OPS } from './tools.js';
 import { upload } from './uploads.js';
+import { chromeEmail, flygoUserName, migrateSource, resolveName, userRename } from './naming.js';
 import { learnPasswords, learnVault, pendingList, scrub, secretCancel, secretFill, secretRequest, vaultDelete, vaultList } from './secrets.js';
 
 const VERSION = chrome.runtime.getManifest().version;
@@ -18,7 +19,8 @@ const PART = 200_000;
 // ------------------------------------------------------------------ state
 const st = {
   extId: null,          // random id of this browser profile (stable)
-  name: '',             // display name chosen by the user
+  name: '',             // display name: tự đặt (naming.js) hoặc người dùng gõ ở popup
+  nameSource: 'auto',   // 'auto' | 'user'
   pairings: {},         // server url -> {browser_id, token, name, slug}
   servers: {},          // server url -> {ws_url, user}: servers this browser connects to
   blocked: {},          // server url -> true: removed / signed out, don't pair again by itself until the user asks
@@ -40,7 +42,7 @@ const parts = new Map();
 const norm = (u) => String(u || '').replace(/\/+$/, '');
 
 const loaded = (async () => {
-  const s = await chrome.storage.local.get(['extId', 'name', 'pairings', 'servers', 'blocked', 'direct', 'disabled', 'daemonKey', 'named']);
+  const s = await chrome.storage.local.get(['extId', 'name', 'pairings', 'servers', 'blocked', 'direct', 'disabled', 'daemonKey', 'named', 'nameSource']);
   st.extId = s.extId || randomId();
   st.name = s.name || '';
   st.pairings = s.pairings || {};
@@ -49,13 +51,14 @@ const loaded = (async () => {
   if (s.direct?.server && !st.servers[s.direct.server]) st.servers[s.direct.server] = { ws_url: s.direct.ws_url, user: s.direct.user || null }; // bản 0.3
   st.disabled = !!s.disabled;
   st.daemonKey = s.daemonKey || (randomId() + randomId());   // khoá bắt tay với daemon cùng máy (TOFU): sinh một lần, giữ luôn
-  st.named = !!s.named;                                        // đã nhắc người dùng đặt tên trình duyệt chưa
+  st.nameSource = migrateSource(s);                            // bản cũ: đã bấm Lưu ở trang đặt tên = tên người dùng
   const toSet = {};
   if (!s.extId) toSet.extId = st.extId;
   if (!s.daemonKey) toSet.daemonKey = st.daemonKey;
+  if (s.nameSource !== st.nameSource) toSet.nameSource = st.nameSource;   // ghi nguồn tên một lần khi lên từ bản cũ
   if (Object.keys(toSet).length) await chrome.storage.local.set(toSet);
 })();
-const save = () => chrome.storage.local.set({ name: st.name, pairings: st.pairings, servers: st.servers, blocked: st.blocked, disabled: st.disabled, direct: null, daemonKey: st.daemonKey, named: st.named });
+const save = () => chrome.storage.local.set({ name: st.name, pairings: st.pairings, servers: st.servers, blocked: st.blocked, disabled: st.disabled, direct: null, daemonKey: st.daemonKey, nameSource: st.nameSource });
 
 function randomId() {
   const b = crypto.getRandomValues(new Uint8Array(18));
@@ -74,6 +77,20 @@ async function browserInfo() {
     if (pick) { engine = /Edge/i.test(pick.brand) ? 'Edge' : /Chromium/i.test(pick.brand) ? 'Chromium' : 'Chrome'; ver = String(pick.version).split('.')[0]; }
   } catch {}
   return { name: st.name || undefined, engine: `${engine}${ver ? ' ' + ver : ''}`, os: ua?.platform || navigator.platform || '' };
+}
+
+// Tên tự đặt (email Chrome → người dùng Flygo → "Chrome · macOS"); tên người dùng gõ thì giữ. Đổi thì báo các máy chủ đang nối.
+async function nameSignals() {
+  const bi = await browserInfo();
+  return { email: await chromeEmail(), flygoUser: flygoUserName(st.servers), engine: bi.engine, os: bi.os };
+}
+async function refreshName() {
+  const r = resolveName({ name: st.name, source: st.nameSource }, await nameSignals());
+  if (!r.changed) return false;
+  st.name = r.name; st.nameSource = r.source;
+  await save();
+  for (const c of openConns()) sendTo(c, { t: 'rename', name: st.name });
+  return true;
 }
 
 // ------------------------------------------------------------------ net (logs + rules, run here; shared by all servers)
@@ -447,8 +464,8 @@ async function pairLocal(target) {
   st.pairings[server] = { browser_id: j.client?.id, token: j.token, name: j.client?.name, slug: j.client?.slug };
   st.servers[server] = { ws_url: j.ws_url, user: j.user || null };
   delete st.blocked[server];
-  if (!st.name && j.client?.name) st.name = j.client.name;
   await save();
+  await refreshName();   // vừa biết người dùng Flygo: tên tự đặt có thể tốt hơn
   live.notice = { text: `Đã kết nối ${new URL(server).host} qua Flygo Chat trên máy này.`, at: Date.now() };
 }
 
@@ -491,6 +508,7 @@ function closeConn(server, reason) {
 async function tick() {
   await loaded;
   if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+  await refreshName();
   if (st.disabled) { for (const s of [...conns.keys()]) closeConn(s, 'disabled'); return render(); }
   await daemonDiscover();   // Flygo daemon cùng máy: tự nối, không cần đăng nhập
   for (const [server, info] of Object.entries(st.servers)) {
@@ -627,6 +645,8 @@ function onFlygo(c, m) {
       if (k) {
         st.pairings[server] = { ...st.pairings[server], browser_id: k.id, name: k.name, slug: k.slug };
         if (!st.name) st.name = k.name;
+        // Tên tự đặt khác tên máy chủ đang giữ (ghép từ trước khi biết email / người dùng): đồng bộ một lần mỗi kết nối.
+        else if (st.nameSource === 'auto' && k.name !== st.name && !c.nameSynced) { c.nameSynced = true; sendTo(c, { t: 'rename', name: st.name }); }
         void save();
       }
       if (m.latest_version && newer(m.latest_version, VERSION)) live.update = { latest_version: m.latest_version, download_url: m.download_url };
@@ -637,7 +657,9 @@ function onFlygo(c, m) {
     case 'rtc_cand': if (c.rtc && rtcPort) rtcPort.postMessage({ op: 'cand', id: c.server, candidate: m.candidate, mid: m.mid }); return;
     case 'renamed':
       st.pairings[server] = { ...st.pairings[server], name: m.name, slug: m.slug };
-      st.name = m.name;
+      // Khác tên mình vừa gửi = đổi từ phía Flygo (trang quản trị, agent browser_rename): coi như người dùng đặt, không tự đè.
+      if (m.name && m.name !== st.name) st.nameSource = 'user';
+      st.name = m.name || st.name;
       void save();
       break;
     case 'revoked':
@@ -687,7 +709,7 @@ async function snapshot() {
       since: c?.since ?? null, lastAt: activity.get(server) ?? null, path: c?.state === 'open' ? (c.dc ? 'p2p' : 'ws') : null };
   });
   return {
-    version: VERSION, name: st.name, disabled: st.disabled, connected: openConns().length, servers,
+    version: VERSION, name: st.name, nameSource: st.nameSource, disabled: st.disabled, connected: openConns().length, servers,
     pairings: Object.fromEntries(Object.entries(st.pairings).map(([k, v]) => [k, { name: v.name, slug: v.slug, browser_id: v.browser_id }])),
     control: live.control, attached: attached.size, agentTabs: agentTabs.size, lastError: live.lastError,
     secrets: { pending: pendingList(), saved: await vaultList().catch(() => []) },
@@ -705,13 +727,13 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     switch (msg.type) {
       case 'get': return snapshot();
       case 'rename': {
-        const name = String(msg.name || '').trim().slice(0, 60);
-        if (!name) return snapshot();
-        st.name = name; st.named = true; await save();
-        sendAll({ t: 'rename', name });
+        const r = userRename(msg.name, await nameSignals());   // trống = quay về tên tự đặt
+        const changed = r.name !== st.name;
+        st.name = r.name; st.nameSource = r.source; await save();
+        if (changed) sendAll({ t: 'rename', name: st.name });
         return snapshot();
       }
-      case 'naming_done': { st.named = true; await save(); return { ok: true }; }
+      case 'refresh_name': await refreshName(); return snapshot();
       case 'stop': sendAll({ t: 'stop' }); await detachAll(); live.control = {}; render(); return snapshot();
       case 'preview_effect': {
         // Popup "thử hiệu ứng" (kiểm tra): show the effect on the active tab for 3 s.
@@ -765,8 +787,8 @@ async function login(serverInput) {
   st.pairings[server] = { browser_id: k.id, token: j.token, name: k.name, slug: k.slug };
   st.servers[server] = { ws_url: j.ws_url, user: j.user?.name || null };
   delete st.blocked[server];
-  if (!st.name) st.name = k.name;
   await save();
+  await refreshName();
   live.notice = { text: `Đã đăng nhập ${u.host}${j.user?.name ? ` (${j.user.name})` : ''}.`, at: Date.now() };
 }
 function b64url(bytes) { return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
@@ -776,17 +798,8 @@ chrome.alarms.create('tick', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'tick') void tick(); if (a.name === 'net-retention') void net.retention(); });
 chrome.alarms.create('net-retention', { periodInMinutes: 30 });
 chrome.runtime.onStartup.addListener(() => void tick());
-// Khi vừa cài: mở cửa sổ nhỏ yêu cầu người dùng đặt tên cho trình duyệt (để dễ nhận biết sau này). Mặc định luôn hiện.
-chrome.runtime.onInstalled.addListener((details) => {
-  void tick();
-  if (details.reason === 'install') void openNaming();
-});
-async function openNaming() {
-  await loaded;
-  if (st.named) return;   // chỉ bỏ qua nếu người dùng đã đặt tên (tên tự suy từ engine không tính)
-  try { await chrome.windows.create({ url: chrome.runtime.getURL('name.html'), type: 'popup', width: 460, height: 360, focused: true }); }
-  catch { try { await chrome.tabs.create({ url: chrome.runtime.getURL('name.html') }); } catch {} }
-}
+// Khi vừa cài: không hỏi tên nữa, tick() tự đặt tên (naming.js) và nối ngay; người dùng đổi tên ở popup nếu muốn.
+chrome.runtime.onInstalled.addListener(() => void tick());
 // For debugging from chrome://extensions (inspect service worker).
 globalThis.__flygo = { st, live, net, attached, conns, tabOwner };
 void tick();
