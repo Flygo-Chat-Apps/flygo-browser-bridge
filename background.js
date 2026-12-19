@@ -10,7 +10,8 @@ import { Net, ensureOffscreen } from './net.js';
 import { DECLARED_TOOLS, NET_OPS } from './tools.js';
 import { upload } from './uploads.js';
 import { chromeEmail, flygoUserName, migrateSource, resolveName, userRename } from './naming.js';
-import { learnPasswords, learnVault, pendingList, scrub, secretCancel, secretFill, secretRequest, vaultDelete, vaultList } from './secrets.js';
+import { learnPasswords, learnVault, pendingList, scrub, secretCancel, secretFill, secretRequest, vaultDelete, vaultFill, vaultList, vaultOffers } from './secrets.js';
+import { authMsg, bridgePub, bridgeSign, daemonFp, randomNonce, verifyDaemon } from './bridgeauth.js';
 
 const VERSION = chrome.runtime.getManifest().version;
 const PING_MS = 20_000;
@@ -26,8 +27,14 @@ const st = {
   servers: {},          // server url -> {ws_url, user}: servers this browser connects to
   blocked: {},          // server url -> true: removed / signed out, don't pair again by itself until the user asks
   disabled: false,      // user pressed "Disconnect"
+  daemonPub: '',        // H1: khoá công khai daemon đã ghim (TOFU, Sếp duyệt ở popup); rỗng = chưa ghim
+  daemonApproved: false,// Sếp đã bấm "Tin daemon này"
+  tabConsent: false,    // H1: cho agent dùng tab Sếp đang mở sẵn (tab agent tự tạo thì luôn được); mặc định tắt (an toàn)
 };
-const live = { control: {}, lastError: null, update: null, notice: null, orgs: [], curOrg: null };
+// live.daemonPending: {pub, fp, changed} khoá daemon chờ Sếp duyệt. live.deniedPub: khoá vừa bị từ chối (không hỏi lại phiên này).
+// live.consentPending: {tabId, url, title} tab Sếp đang mở mà agent muốn dùng, chờ cho phép.
+const live = { control: {}, lastError: null, update: null, notice: null, orgs: [], curOrg: null, daemonPending: null, deniedPub: '', consentPending: null, uploadRoots: [] };
+const consented = new Set();   // H1: tab Sếp đã cho phép agent dùng trong phiên service-worker này (tab agent tự tạo không cần)
 const conns = new Map();      // server url -> {ws, state, rtt, pingAt, pingTimer, error, since}
 const activity = new Map();   // server url -> last time an agent used this browser through it (popup "last activity")
 const attached = new Set();   // tab ids with the debugger attached (any server)
@@ -42,7 +49,7 @@ let partSeq = 0;
 const parts = new Map();
 
 const loaded = (async () => {
-  const s = await chrome.storage.local.get(['extId', 'name', 'pairings', 'servers', 'blocked', 'direct', 'disabled', 'daemonKey', 'named', 'nameSource']);
+  const s = await chrome.storage.local.get(['extId', 'name', 'pairings', 'servers', 'blocked', 'direct', 'disabled', 'daemonKey', 'named', 'nameSource', 'daemonPub', 'daemonApproved', 'tabConsent']);
   st.extId = s.extId || randomId();
   st.name = s.name || '';
   st.pairings = s.pairings || {};
@@ -50,6 +57,9 @@ const loaded = (async () => {
   st.blocked = s.blocked || {};
   if (s.direct?.server && !st.servers[s.direct.server]) st.servers[s.direct.server] = { ws_url: s.direct.ws_url, user: s.direct.user || null }; // bản 0.3
   st.disabled = !!s.disabled;
+  st.daemonPub = s.daemonPub || '';
+  st.daemonApproved = !!s.daemonApproved;
+  st.tabConsent = !!s.tabConsent;
   st.daemonKey = s.daemonKey || (randomId() + randomId());   // khoá bắt tay với daemon cùng máy (TOFU): sinh một lần, giữ luôn
   st.nameSource = migrateSource(s);                            // bản cũ: đã bấm Lưu ở trang đặt tên = tên người dùng
   const toSet = {};
@@ -58,7 +68,7 @@ const loaded = (async () => {
   if (s.nameSource !== st.nameSource) toSet.nameSource = st.nameSource;   // ghi nguồn tên một lần khi lên từ bản cũ
   if (Object.keys(toSet).length) await chrome.storage.local.set(toSet);
 })();
-const save = () => chrome.storage.local.set({ name: st.name, pairings: st.pairings, servers: st.servers, blocked: st.blocked, disabled: st.disabled, direct: null, daemonKey: st.daemonKey, nameSource: st.nameSource });
+const save = () => chrome.storage.local.set({ name: st.name, pairings: st.pairings, servers: st.servers, blocked: st.blocked, disabled: st.disabled, direct: null, daemonKey: st.daemonKey, nameSource: st.nameSource, daemonPub: st.daemonPub, daemonApproved: st.daemonApproved, tabConsent: st.tabConsent });
 
 function randomId() {
   const b = crypto.getRandomValues(new Uint8Array(18));
@@ -141,10 +151,13 @@ async function addToGroup(tabId) {
   } catch {}
 }
 
+const secretLock = new Map();   // M2: tabId -> thời điểm hết khoá đọc (chặn Runtime.evaluate/DOM.* một lúc ngay sau khi điền mật khẩu)
 const secretDeps = {
   tabsOf: (server) => [...tabOwner].filter(([, o]) => o === server).map(([t]) => t),
   attached: (tabId) => attached.has(tabId),
   changed: () => render(),
+  uploadRoots: () => live.uploadRoots,                              // P3: gốc tuyệt đối daemon cho phép đính tệp
+  lockTab: (tabId) => { if (tabId !== undefined) secretLock.set(tabId, Date.now() + 4000); },   // M2
 };
 
 /** Bring the tab an agent of this server used last (else any of its tabs) to the front. */
@@ -165,6 +178,13 @@ async function rpc(server, method, params) {
       const [target, ver] = params;
       const owner = tabOwner.get(target.tabId);
       if ((attached.has(target.tabId) || attaching.has(target.tabId)) && owner && owner !== server) throw new Error('Tab đang được agent của máy chủ khác điều khiển');
+      // H1: tab Sếp đang mở sẵn (không phải tab agent tự tạo) cần Sếp cho phép trước lần điều khiển đầu. Mặc định bật (an toàn).
+      if (!agentTabs.has(target.tabId) && !st.tabConsent && !consented.has(target.tabId)) {
+        const tab = await chrome.tabs.get(target.tabId).catch(() => null);
+        live.consentPending = { tabId: target.tabId, url: tab?.url || '', title: tab?.title || '', server };
+        blinkBadge(); render();
+        throw new Error('Cần Sếp cho phép agent dùng tab đang mở này: mở popup Flygo Browser Bridge rồi bấm "Cho phép", sau đó thử lại.');
+      }
       tabOwner.set(target.tabId, server);
       // One attach per tab even when Playwright asks twice at once (auto-attach + new target).
       if (!attached.has(target.tabId)) {
@@ -194,6 +214,10 @@ async function rpc(server, method, params) {
     case 'chrome.debugger.sendCommand': {
       const [target, m, p] = params;
       if (tabOwner.get(target.tabId) !== server) throw new Error('Tab không thuộc phiên điều khiển này');
+      // M2: ngay sau khi điền mật khẩu, chặn các lệnh đọc nội dung trang vài giây (giảm cơ hội agent đọc ngược giá trị vừa điền).
+      const lockUntil = secretLock.get(target.tabId) || 0;
+      if (lockUntil > Date.now()) { if (/^(Runtime\.(evaluate|callFunctionOn|getProperties)|DOM\.(getAttributes|getOuterHTML|getBoxModel|getContentQuads)|DOMSnapshot\.|Accessibility\.)/.test(m)) throw new Error('Vừa điền mật khẩu vào tab này — tạm khoá đọc trang vài giây (chống rò mật khẩu).'); }
+      else if (lockUntil) secretLock.delete(target.tabId);
       lastTab.set(server, target.tabId);
       if (m === 'Input.dispatchMouseEvent' && !target.sessionId) void cursor(target.tabId, p);
       // Playwright's own Fetch interception is merged with our network rules (one debugger session per tab).
@@ -287,9 +311,21 @@ async function detachAll(server) {
   refreshBadge();
 }
 
+// P3: chặn địa chỉ nội bộ/loopback/link-local — agent bị tiêm không đọc được trang admin router / localhost bằng cookie của Sếp.
+// (Chặn theo literal IP + tên; không giải DNS được ở đây nên tên trỏ về IP riêng vẫn lọt — daemon/mạng chặn thêm nếu cần.)
+function isPrivateHost(host) {
+  const h = String(host).toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.home.arpa')) return true;
+  if (/^(::1|::ffff:127\.|fe80:|fc|fd)/.test(h)) return true;                 // IPv6 loopback/link-local/ULA
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) { const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 127 || a === 0 || a === 10 || a === 169 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127)) return true; }
+  return false;
+}
 async function fetchForAgent(url, maxBytes = 50 * 1024 * 1024) {
   const u = new URL(String(url));
   if (!/^https?:$/.test(u.protocol)) throw new Error('only http(s) URLs');
+  if (isPrivateHost(u.hostname)) throw new Error('không tải được địa chỉ nội bộ/loopback');
   const r = await fetch(u, { credentials: 'include' });
   const buf = new Uint8Array(await r.arrayBuffer());
   if (buf.length > maxBytes) throw new Error(`file too large (${buf.length} bytes)`);
@@ -419,7 +455,8 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   const c = ownerConn(tabId);
-  attached.delete(tabId); agentTabs.delete(tabId); tabOwner.delete(tabId);
+  attached.delete(tabId); agentTabs.delete(tabId); tabOwner.delete(tabId); consented.delete(tabId);
+  if (live.consentPending?.tabId === tabId) { live.consentPending = null; render(); }
   if (c) sendTo(c, { method: 'chrome.tabs.onRemoved', params: [tabId] }); else sendAll({ method: 'chrome.tabs.onRemoved', params: [tabId] });
   refreshBadge();
 });
@@ -451,9 +488,10 @@ async function daemonDiscover() {
       const r = await fetch(`${origin}/bridge/hello`, { signal: AbortSignal.timeout(1200), cache: 'no-store', headers: { 'X-Flygo-Bridge': chrome.runtime.id } });
       d = r.ok ? await r.json() : null;
     } catch {}
-    if (!d?.daemon || !d.ws_url) { delete st.servers[origin]; continue; }   // daemon down: drop so the connection closes
-    // Kept in memory only (re-discovered each tick); the existing connect() loop picks it up.
-    st.servers[origin] = { ws_url: d.ws_url, user: d.name ? { name: d.name } : null, daemon: true };
+    if (!d?.daemon) { delete st.servers[origin]; continue; }   // daemon down: drop so the connection closes
+    // Kept in memory only (re-discovered each tick); the existing connect() loop picks it up. KHÔNG dùng d.ws_url (H1): extension
+    // cứng hoá ws://127.0.0.1:<port>/ws nên daemon không chuyển kết nối ra ngoài máy được.
+    st.servers[origin] = { user: d.name ? { name: d.name } : null, daemon: true };
     st.pairings[origin] = { ...st.pairings[origin], token: st.daemonKey, name: st.name || st.pairings[origin]?.name };
     return origin;
   }
@@ -480,8 +518,8 @@ async function tick() {
   await refreshName();
   if (st.disabled) { for (const s of [...conns.keys()]) closeConn(s, 'disabled'); render(); tickTimer = setTimeout(() => void tick(), 5000); return; }
   await daemonDiscover();   // Flygo daemon cùng máy: tự nối, không cần đăng nhập
-  for (const [server, info] of Object.entries(st.servers)) {
-    if (!conns.has(server) && info?.ws_url && st.pairings[server]?.token) connect(server);
+  for (const server of Object.keys(st.servers)) {
+    if (!conns.has(server) && isDaemon(server) && st.pairings[server]?.token) connect(server);
   }
   // Daemon biến mất (tắt / đổi cổng): đóng kết nối tương ứng.
   for (const s of [...conns.keys()]) if (!st.servers[s]) closeConn(s, 'daemon gone');
@@ -490,17 +528,20 @@ async function tick() {
 }
 
 function connect(server) {
-  const info = st.servers[server];
-  const c = { server, ws: null, state: 'connecting', rtt: null, pingAt: 0, pingTimer: null, error: null, since: null, dc: false, rtc: null };
+  const c = { server, ws: null, state: 'connecting', rtt: null, pingAt: 0, pingTimer: null, error: null, since: null, dc: false, rtc: null, cnonce: '', authed: false };
   conns.set(server, c);
   let ws;
-  try { ws = new WebSocket(info.ws_url); } catch (e) { c.state = 'error'; c.error = String(e?.message || e); conns.delete(server); return; }
+  // H1: cứng hoá ws://127.0.0.1:<port>/ws (từ origin daemon đã dò), KHÔNG dùng ws_url do phía kia khai → không ra ngoài máy được.
+  const wsUrl = server.replace(/^http:/, 'ws:') + '/ws';
+  try { ws = new WebSocket(wsUrl); } catch (e) { c.state = 'error'; c.error = String(e?.message || e); conns.delete(server); return; }
   c.ws = ws;
   ws.onopen = async () => {
     c.state = 'open'; c.error = null; c.since = Date.now();
     const bi = await browserInfo();
+    c.cnonce = randomNonce();
+    let ext_pub = ''; try { ext_pub = await bridgePub(); } catch {}
     ws.send(JSON.stringify({
-      t: 'hello', token: st.pairings[server]?.token,
+      t: 'hello', token: st.pairings[server]?.token, ext_pub, cnonce: c.cnonce,
       client: { type: 'extension', kind: 'browser', name: st.name || bi.engine, version: VERSION, engine: bi.engine, os: bi.os },
       tools: DECLARED_TOOLS, capabilities: ['cdp'], exclusive: true, info: bi,
     }));
@@ -527,6 +568,42 @@ function connect(server) {
     setTimeout(() => void tick(), 3000 + Math.random() * 3000);
   };
   ws.onerror = () => { c.error = 'Không nối được máy chủ, đang thử lại…'; };
+}
+
+// ------------------------------------------------------------------ H1: xác thực daemon (thách-đáp + ghim khoá, Sếp duyệt lần đầu)
+async function onAuthChallenge(c, m) {
+  if (conns.get(c.server) !== c) return;
+  const dpub = String(m.dpub || ''), dnonce = String(m.dnonce || ''), sig = String(m.sig || '');
+  if (!dpub || !dnonce || !sig) { live.lastError = 'Bắt tay daemon thiếu dữ liệu.'; closeConn(c.server, 'bad challenge'); render(); return; }
+  if (!(await verifyDaemon(dpub, authMsg('daemon', c.cnonce, dnonce), sig))) {
+    live.lastError = 'Daemon không chứng minh được danh tính (chữ ký sai) — có thể tiến trình lạ chiếm cổng. Đã ngắt.';
+    closeConn(c.server, 'bad daemon sig'); render(); return;
+  }
+  if (st.daemonPub && dpub === st.daemonPub) { st.daemonApproved = true; return void sendAuth(c, dnonce); }   // đã ghim, khớp → đáp thẳng
+  if (st.daemonPub && dpub !== st.daemonPub) {
+    // KHOÁ DAEMON ĐỔI (như SSH known_hosts đổi): nghi ngờ — BẮT Sếp duyệt lại ở popup; không tự đáp. Đóng kết nối (tránh timeout auth 10s).
+    if (dpub === live.deniedPub) { closeConn(c.server, 'daemon denied'); return; }
+    live.daemonPending = { pub: dpub, fp: await daemonFp(dpub), name: (st.servers[c.server]?.user?.name || st.pairings[c.server]?.name || ''), changed: true };
+    live.lastError = 'Khoá daemon trên máy đã ĐỔI — nghi ngờ. Cần Sếp duyệt lại ở popup mới kết nối.';
+    closeConn(c.server, 'khoá daemon đổi'); blinkBadge(); render();
+    return;
+  }
+  // LẦN ĐẦU (chưa ghim): tự ghim (TOFU, như SSH lần đầu) rồi ký đáp — không bắt bấm, để fleet force-install chạy mượt.
+  st.daemonPub = dpub; st.daemonApproved = true; live.lastError = null; await save();
+  sendAuth(c, dnonce);
+}
+async function sendAuth(c, dnonce) {
+  try { const sig = await bridgeSign(authMsg('ext', c.cnonce, dnonce)); c.authed = true; sendWs(c, { t: 'auth', sig }); }
+  catch (e) { live.lastError = 'Không ký được bắt tay: ' + String(e?.message || e); closeConn(c.server, 'sign fail'); render(); }
+}
+function approveDaemon() {
+  if (!live.daemonPending) return;
+  st.daemonPub = live.daemonPending.pub; st.daemonApproved = true; live.daemonPending = null; live.deniedPub = ''; live.lastError = null;
+  void save(); void tick();   // nối lại → thách-đáp khớp khoá đã ghim → tự đáp
+}
+function denyDaemon() {
+  if (live.daemonPending) live.deniedPub = live.daemonPending.pub;
+  live.daemonPending = null; render();
 }
 
 /** A message from the server, over the WebSocket or the WebRTC channel. */
@@ -598,7 +675,15 @@ function onFlygo(c, m) {
   const server = c.server;
   switch (m.t) {
     case 'pong': if (c.pingAt) { c.rtt = Date.now() - c.pingAt; sendTo(c, { t: 'rtt', ms: c.rtt }); } break;
+    case 'auth_challenge': {
+      // H1: daemon chứng minh danh tính bằng chữ ký trên cnonce+dnonce. Verify → (ghim/duyệt lần đầu) → ký đáp.
+      void onAuthChallenge(c, m);
+      return;
+    }
     case 'welcome': {
+      // H1 chống hạ cấp: đã ghim khoá daemon mà lại được welcome KHÔNG qua thách-đáp = nghi tiến trình lạ giả daemon cũ. Ngắt.
+      if (st.daemonPub && !c.authed) { live.lastError = 'Daemon bỏ qua xác thực khoá (nghi tiến trình lạ chiếm cổng). Đã ngắt.'; closeConn(server, 'downgrade'); render(); return; }
+      live.uploadRoots = Array.isArray(m.upload_roots) ? m.upload_roots.map(String) : [];
       const k = m.client || m.browser;
       if (k) {
         st.pairings[server] = { ...st.pairings[server], browser_id: k.id, name: k.name, slug: k.slug };
@@ -674,10 +759,14 @@ async function snapshot() {
       up: !!origin, state, port: origin ? (Number(new URL(origin).port) || DAEMON_PORTS[0]) : DAEMON_PORTS[0],
       slug: origin ? (st.pairings[origin]?.slug || null) : null, daemonName: origin ? (st.servers[origin]?.user?.name || null) : null,
       rtt: c?.rtt ?? null, since: c?.since ?? null, lastAt: origin ? (activity.get(origin) ?? null) : null, error: c?.error ?? null,
+      authed: c?.authed ?? false, pinned: !!st.daemonPub,
     },
     orgs: (live.orgs || []).map((o) => ({ id: o.id, name: o.name, host: o.host, owner: o.owner, current: !!(cur && o.id === cur) })),
+    daemonPending: live.daemonPending ? { fp: live.daemonPending.fp, name: live.daemonPending.name, changed: !!live.daemonPending.changed } : null,
+    consentPending: live.consentPending ? { title: live.consentPending.title, url: live.consentPending.url } : null,
+    tabConsent: st.tabConsent,
     control: live.control, attached: attached.size, agentTabs: agentTabs.size, lastError: live.lastError,
-    secrets: { pending: pendingList(), saved: await vaultList().catch(() => []) },
+    secrets: { pending: pendingList(), saved: await vaultList().catch(() => []), offers: vaultOffers() },
     update: live.update, notice: live.notice && Date.now() - live.notice.at < 60_000 ? live.notice : null, net: await net.summary(),
   };
 }
@@ -707,6 +796,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       case 'toggle': st.disabled = !st.disabled; await save(); if (st.disabled) { for (const s of [...conns.keys()]) closeConn(s, 'disabled'); await detachAll(); } void tick(); return snapshot();
       case 'show_agent': await showAgentTab(null); return snapshot();
       case 'vault_delete': await vaultDelete(String(msg.origin || '')); return snapshot();
+      case 'approve_daemon': approveDaemon(); return snapshot();                 // H1: Sếp tin khoá daemon
+      case 'deny_daemon': denyDaemon(); return snapshot();
+      case 'approve_tab': if (live.consentPending) { consented.add(live.consentPending.tabId); live.consentPending = null; render(); } return snapshot();   // H1: cho agent dùng tab đang mở
+      case 'deny_tab': live.consentPending = null; render(); return snapshot();
+      case 'set_tab_consent': st.tabConsent = !!msg.on; if (!st.tabConsent) consented.clear(); await save(); render(); return snapshot();
+      case 'vault_fill': return { ok: await vaultFill(secretDeps, String(msg.id || '')) };   // M2: Sếp bấm điền mật khẩu đã nhớ
     }
   })().then(reply, (e) => reply({ error: String(e?.message || e) }));
   return true;

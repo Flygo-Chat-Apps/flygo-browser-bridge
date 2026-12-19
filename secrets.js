@@ -5,6 +5,7 @@
 // - vault: "remember on this browser" keeps the password per origin, encrypted with a non-extractable key held in IndexedDB.
 const TTL = 5 * 60_000;
 const pending = new Map(); // id -> {server, origin, kind, label, key, exp}
+const pendingVaultFill = new Map(); // M2: id -> {server, origin, kind, label, agent, exp} — mật khẩu đã nhớ, chờ Sếp bấm "Điền" ở popup
 
 // ---------------------------------------------------------------- scrubbing
 // Playwright's accessibility snapshot shows the value of password fields, and evaluate / network logs could too. Every message
@@ -111,7 +112,7 @@ function focusMarked(id) {
   if (!el) return { found: false };
   el.focus();
   try { if (typeof el.select === 'function') el.select(); else document.execCommand('selectAll'); } catch {}
-  return { found: true, origin: location.origin };
+  return { found: true, origin: location.origin, isPassword: !!(el.matches && el.matches('input[type=password]')) };
 }
 function checkMarked(id, value, fallback) {
   const el = document.querySelector(`[data-flygo-secret="${CSS.escape(id)}"]`);
@@ -131,17 +132,20 @@ function checkMarked(id, value, fallback) {
   return { ok };
 }
 
-/** Type value into the field marked with id, in a tab this server controls, only on the given origin. */
-async function fillMarked(deps, server, id, origin, value) {
+/** Type value into the field marked with id, in a tab this server controls, only on the given origin.
+ * M2: mật khẩu (kind='password') chỉ điền vào input[type=password]; sau khi điền khoá đọc trang vài giây (deps.lockTab). */
+async function fillMarked(deps, server, id, origin, value, kind) {
   for (const tabId of deps.tabsOf(server)) {
     let res;
     try { res = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: focusMarked, args: [id] }); } catch { continue; }
     const hit = res.find((r) => r.result?.found);
     if (!hit) continue;
     if (hit.result.origin !== origin) return { ok: false, final: true, error: `Tab đã chuyển sang ${hit.result.origin}, không phải ${origin}: không điền.` };
+    if (kind === 'password' && !hit.result.isPassword) return { ok: false, final: true, error: 'Chỉ điền mật khẩu vào ô mật khẩu (input[type=password]).' };
     try { if (deps.attached(tabId)) await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text: value }); } catch {}
     const [chk] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [hit.frameId] }, func: checkMarked, args: [id, value, true] });
-    return chk?.result?.ok ? { ok: true } : { ok: false, error: 'Không gõ được vào ô (trang chặn?).' };
+    if (chk?.result?.ok) { if (kind === 'password') deps.lockTab?.(tabId); return { ok: true, tabId }; }
+    return { ok: false, error: 'Không gõ được vào ô (trang chặn?).' };
   }
   return { ok: false, error: 'Không thấy ô cần điền nữa (tab đã đóng hoặc trang đã tải lại). Agent cần hỏi lại.', final: true };
 }
@@ -154,9 +158,9 @@ export async function secretRequest(deps, server, p) {
   if (kind === 'password') {
     const saved = await vaultGet(origin).catch(() => null);
     if (saved !== null) {
-      addKnown(saved, 365 * 86400_000);
-      const r = await fillMarked(deps, server, id, origin, saved);
-      if (r.ok) return { filled: true, from: 'saved' };
+      // M2: KHÔNG tự điền im lặng (agent bị tiêm prompt có thể kích hoạt rồi đọc ngược). Mời ở popup; Sếp bấm "Điền" (vault_fill) mới điền.
+      pendingVaultFill.set(id, { server, origin, kind, label: String(p.label || '').slice(0, 120), agent: String(p.agent || ''), exp: Date.now() + TTL });
+      deps.changed();
     }
   }
   const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
@@ -193,7 +197,7 @@ export async function secretFill(deps, server, p) {
   const value = String(msg?.v ?? '');
   if (!value) return { ok: false, error: 'Giá trị trống.' };
   addKnown(value, req.kind === 'otp' ? 10 * 60_000 : req.kind === 'password' ? 365 * 86400_000 : KEEP);
-  const r = await fillMarked(deps, server, id, req.origin, value);
+  const r = await fillMarked(deps, server, id, req.origin, value, req.kind);
   if (r.final || r.ok) { drop(id); deps.changed(); }
   if (!r.ok) return r;
   let remembered = false;
@@ -207,4 +211,23 @@ export function pendingList() {
   const now = Date.now();
   for (const [id, p] of pending) if (p.exp <= now) pending.delete(id);
   return [...pending.values()].map((p) => ({ origin: p.origin, kind: p.kind, label: p.label, agent: p.agent, exp: p.exp }));
+}
+
+// ---------------------------------------------------------------- M2: điền mật khẩu đã nhớ CHỈ khi Sếp bấm ở popup
+/** Danh sách lời mời điền mật khẩu đã nhớ (popup hiện nút "Điền"). */
+export function vaultOffers() {
+  const now = Date.now();
+  for (const [id, o] of pendingVaultFill) if (o.exp <= now) pendingVaultFill.delete(id);
+  return [...pendingVaultFill].map(([id, o]) => ({ id, origin: o.origin, label: o.label, agent: o.agent, exp: o.exp }));
+}
+/** Sếp bấm "Điền": lấy mật khẩu đã nhớ cho origin và điền vào ô (chỉ input[type=password]). */
+export async function vaultFill(deps, id) {
+  const o = pendingVaultFill.get(id);
+  if (!o || o.exp <= Date.now()) { pendingVaultFill.delete(id); return false; }
+  const saved = await vaultGet(o.origin).catch(() => null);
+  if (saved === null) { pendingVaultFill.delete(id); return false; }
+  addKnown(saved, 365 * 86400_000);
+  const r = await fillMarked(deps, o.server, id, o.origin, saved, 'password');
+  if (r.ok || r.final) { pendingVaultFill.delete(id); deps.changed(); }
+  return !!r.ok;
 }

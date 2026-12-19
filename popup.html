@@ -22,6 +22,9 @@
       <div class="pills" id="stats"></div>
     </div>
 
+    <div class="alert hidden" id="daemonPending"></div>
+    <div class="alert hidden" id="consentPending"></div>
+    <div class="wait hidden" id="offers"></div>
     <div class="wait hidden" id="secretWait"></div>
 
     <div class="card">
@@ -48,6 +51,7 @@
         <div class="hint">Mật khẩu đã nhớ cho agent (chỉ trên trình duyệt này):</div>
         <div id="vault"></div>
       </div>
+      <label class="toggle"><input type="checkbox" id="tabConsent"><span>Cho agent tự dùng tab đang mở (không hỏi mỗi lần)</span></label>
       <button id="preview">Thử hiệu ứng điều khiển</button>
       <button id="disable">Tạm ngắt agent</button>
     </div>

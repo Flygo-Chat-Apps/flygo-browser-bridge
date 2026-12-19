@@ -135,3 +135,19 @@ button.icon.ok { background:var(--ok-soft); color:var(--ok); border-color:var(--
 
 /* "Xem agent" button icon alignment */
 #show { display:flex; align-items:center; justify-content:center; gap:7px; }
+
+/* H1/M2: cảnh báo khoá daemon đổi, xin phép tab, công tắc */
+.alert { background: #fff6ed; border: 1px solid #f0c391; border-radius: 10px; padding: 10px 12px; margin: 0 0 10px; font-size: 13px; }
+.alert .aTitle { font-weight: 700; color: #9a5b12; margin-bottom: 3px; }
+.alert .aBody { color: #5b4a37; line-height: 1.45; }
+.alert .aBody code { background: #f3e6d4; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+.alert .aRow { display: flex; gap: 8px; margin-top: 9px; }
+.alert .aRow button { flex: 1; }
+.toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink, #222); margin: 4px 0 8px; cursor: pointer; }
+.toggle input { width: 15px; height: 15px; }
+@media (prefers-color-scheme: dark) {
+  .alert { background: #2a1f12; border-color: #5c3f1d; }
+  .alert .aTitle { color: #f0b267; }
+  .alert .aBody { color: #d8c5ad; }
+  .alert .aBody code { background: #3a2a16; }
+}

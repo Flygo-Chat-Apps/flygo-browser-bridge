@@ -84,6 +84,30 @@ function render(s) {
   $('notice').innerHTML = note;
   $('notice').classList.toggle('hidden', !note);
 
+  // H1: khoá daemon ĐỔI → cảnh báo, chỉ nối lại khi Sếp duyệt (như SSH known_hosts đổi).
+  const dp = s.daemonPending;
+  $('daemonPending').innerHTML = dp ? '<div class="aTitle">⚠️ Khoá daemon trên máy đã đổi</div>'
+    + `<div class="aBody">Vân tay mới: <code>${esc(dp.fp)}</code>${dp.name ? ' · ' + esc(dp.name) : ''}. Chỉ bấm "Tin khoá này" nếu Sếp vừa cài lại Flygo trên máy. Nếu không, có thể một chương trình lạ đang giả daemon.</div>`
+    + '<div class="aRow"><button id="approveDaemon" class="primary">Tin khoá này</button><button id="denyDaemon">Không</button></div>' : '';
+  $('daemonPending').classList.toggle('hidden', !dp);
+  if (dp) { $('approveDaemon').onclick = async () => render(await ask({ type: 'approve_daemon' })); $('denyDaemon').onclick = async () => render(await ask({ type: 'deny_daemon' })); }
+
+  // H1: agent xin dùng tab Sếp đang mở sẵn.
+  const cp = s.consentPending;
+  $('consentPending').innerHTML = cp ? '<div class="aTitle">Agent muốn dùng tab đang mở của Sếp</div>'
+    + `<div class="aBody">${esc(cp.title || host(cp.url) || 'Tab hiện tại')}</div>`
+    + '<div class="aRow"><button id="approveTab" class="primary">Cho phép</button><button id="denyTab">Từ chối</button></div>' : '';
+  $('consentPending').classList.toggle('hidden', !cp);
+  if (cp) { $('approveTab').onclick = async () => render(await ask({ type: 'approve_tab' })); $('denyTab').onclick = async () => render(await ask({ type: 'deny_tab' })); }
+
+  // M2: mật khẩu đã nhớ — chỉ điền khi Sếp bấm.
+  const offers = s.secrets?.offers || [];
+  $('offers').innerHTML = offers.map((o) => `<div class="mg"><span>Điền mật khẩu đã nhớ cho <b>${esc(host(o.origin))}</b>${o.agent ? ' (' + esc(o.agent) + ')' : ''}?</span><button data-id="${esc(o.id)}">Điền</button></div>`).join('');
+  $('offers').classList.toggle('hidden', !offers.length);
+  for (const b of $('offers').querySelectorAll('button')) b.onclick = async () => { await ask({ type: 'vault_fill', id: b.dataset.id }); void refresh(); };
+
+  $('tabConsent').checked = !!s.tabConsent;
+
   // Waiting for the owner to send a password / code through the link the agent shared.
   const waits = s.secrets?.pending || [];
   const kindName = { password: 'mật khẩu', otp: 'mã OTP', text: 'giá trị' };
@@ -108,6 +132,7 @@ $('resume').onclick = async () => render(await ask({ type: 'toggle' }));
 $('disable').onclick = async () => render(await ask({ type: 'toggle' }));
 $('show').onclick = async () => { await ask({ type: 'show_agent' }); window.close(); };
 $('preview').onclick = async () => render(await ask({ type: 'preview_effect' }));
+$('tabConsent').onchange = async () => render(await ask({ type: 'set_tab_consent', on: $('tabConsent').checked }));
 
 // Copy the browser name to the clipboard.
 $('copyName').onclick = async () => {

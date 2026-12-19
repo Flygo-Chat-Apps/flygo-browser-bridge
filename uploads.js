@@ -1,8 +1,8 @@
 // Large uploads without moving the bytes through the server: the extension downloads the file on this machine (chrome.downloads,
 // with the browser's own cookies, so chat attachments work too) or takes a file already in an allowed local folder, then hands the
 // file to the page's <input type=file> by path (CDP DOM.setFileInputFiles). Only files the extension downloaded itself, or files
-// under the agent's workspace / Downloads / Desktop, can be attached: an agent cannot pick arbitrary local files (keys, documents).
-const ALLOWED = /\/(flygo-agent\/workspaces|Downloads|Desktop)\//;
+// under roots the daemon declares (welcome.upload_roots: ~/flygo-agent/workspaces, ~/Downloads, ~/Desktop, realpath'd), can be
+// attached: an agent cannot pick arbitrary local files (keys, documents). P3: neo theo gốc tuyệt đối, chặn '..' và thư/tệp ẩn.
 const ours = new Set(); // absolute paths this extension downloaded
 
 function waitDownload(id, ms) {
@@ -26,10 +26,13 @@ export async function upload(deps, server, p) {
   if (!/^[A-Za-z0-9_-]{16,32}$/.test(id)) throw new Error('yêu cầu không hợp lệ');
   let file, bytes = 0;
   if (p.path) {
-    const path = String(p.path);
-    if (!path.startsWith('/') || path.includes('/../') || !(ALLOWED.test(path) || ours.has(path)))
-      return { ok: false, error: 'Chỉ gắn được tệp trong ~/flygo-agent/workspaces, ~/Downloads hoặc ~/Desktop của máy này (hoặc đưa URL).' };
-    file = path;
+    const fp = String(p.path);
+    const roots = deps.uploadRoots?.() || [];
+    const badSeg = fp.split('/').some((s) => s === '..' || (s.length > 0 && s[0] === '.'));   // chặn '..' và thư/tệp ẩn (.ssh, .env…)
+    const underRoot = roots.some((r) => r && (fp === r || fp.startsWith(r.replace(/\/+$/, '') + '/')));
+    if (!fp.startsWith('/') || badSeg || !(underRoot || ours.has(fp)))
+      return { ok: false, error: 'Chỉ gắn được tệp trong thư mục cho phép của máy này (~/flygo-agent/workspaces, ~/Downloads, ~/Desktop), không theo lối tắt/ẩn — hoặc đưa URL.' };
+    file = fp;
   } else {
     const url = String(p.url || '');
     if (!/^https?:\/\//.test(url)) return { ok: false, error: 'cần url http(s) hoặc path' };
