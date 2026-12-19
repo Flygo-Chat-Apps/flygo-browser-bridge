@@ -18,7 +18,7 @@
         <button id="stop" class="stop"><svg width="10" height="10" viewBox="0 0 10 10"><rect width="10" height="10" rx="1.5" fill="currentColor"/></svg>Dừng</button>
       </div>
       <button id="resume" class="primary hidden">Nối lại</button>
-      <button id="show" class="hidden">Xem agent đang làm</button>
+      <button id="show" class="hidden"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>Xem agent đang làm</button>
       <div class="pills" id="stats"></div>
     </div>
 
@@ -26,34 +26,30 @@
 
     <div class="card">
       <label for="name">Tên trình duyệt</label>
-      <input id="name" maxlength="60" spellcheck="false" autocomplete="off" placeholder="Tự đặt tên, gõ để đổi">
+      <div class="nameRow">
+        <input id="name" maxlength="60" spellcheck="false" autocomplete="off" placeholder="Tự đặt tên, gõ để đổi">
+        <button id="copyName" class="icon" title="Sao chép tên" aria-label="Sao chép tên"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+      </div>
       <div class="tag" id="tag"></div>
       <div class="nameHint hidden" id="nameHint">Tên tự đặt. Gõ tên khác rồi nhấn Enter nếu muốn; xoá trống để quay về tên tự đặt.</div>
       <button id="useEmail" class="link hidden">Dùng email Chrome làm tên</button>
     </div>
 
     <div class="card">
-      <div class="secHead"><span>Máy chủ tự kết nối</span><span class="count" id="srvCount"></span></div>
-      <div id="servers"></div>
+      <div class="secHead"><span>Kết nối qua daemon</span></div>
+      <div id="daemon"></div>
     </div>
 
     <div class="notice hidden" id="notice"></div>
 
     <div id="manual" class="card hidden">
       <div class="secHead"><span>Cài đặt</span></div>
-      <div id="manage"></div>
       <div class="hidden" id="vaultBox">
         <div class="hint">Mật khẩu đã nhớ cho agent (chỉ trên trình duyệt này):</div>
         <div id="vault"></div>
       </div>
-      <div class="hidden" id="pairApp">
-        <div class="hint" id="pairAppHint"></div>
-        <button id="doPairApp" class="primary">Kết nối qua Flygo Chat</button>
-      </div>
-      <div class="hidden" id="login">
-        <div class="hint">Thêm máy chủ Flygo Chat thủ công:</div>
-        <div class="addRow"><input id="server" placeholder="chat.congty.vn" spellcheck="false"><button id="doLogin" class="primary">Đăng nhập</button></div>
-      </div>
+      <button id="preview">Thử hiệu ứng điều khiển</button>
+      <button id="disable">Tạm ngắt agent</button>
     </div>
   </main>
   <script src="popup.js" type="module"></script>

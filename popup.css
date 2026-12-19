@@ -103,3 +103,35 @@ button.primary:hover { filter:brightness(1.06); }
 .wait { padding:9px 12px; border-radius:10px; background:var(--accent-soft); color:var(--accent); font-size:12px; }
 .wait b { font-weight:650; }
 .wait div + div { margin-top:4px; }
+
+/* name row + copy */
+.nameRow { display:flex; gap:6px; align-items:center; }
+.nameRow input { flex:1; }
+#copyName { flex:none; }
+button.icon.ok { background:var(--ok-soft); color:var(--ok); border-color:var(--ok-soft); }
+
+/* daemon (hàng chính) + tổ chức qua daemon */
+.daemon { display:flex; align-items:center; gap:10px; padding:10px; border:1px solid var(--line); border-radius:11px; background:var(--accent-soft); }
+.daemon .dIc { width:36px; height:36px; border-radius:10px; flex:none; display:grid; place-items:center; background:var(--card); border:1px solid var(--line); color:var(--accent); }
+.daemon .meta { flex:1; min-width:0; }
+.daemon .h { font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.daemon .u { display:flex; align-items:center; gap:6px; color:var(--mute); font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.daemon .side { text-align:right; flex:none; }
+.daemon .t { display:block; margin-top:3px; color:var(--mute); font-size:10.5px; }
+.lat { font:600 10px ui-monospace, SFMono-Regular, Menlo, monospace; color:var(--accent); background:var(--card); border:1px solid var(--line); border-radius:5px; padding:1px 5px; flex:none; }
+
+.orgWrap { margin:8px 0 0 18px; padding-left:14px; border-left:2px dashed var(--line); }
+.orgHint { color:var(--mute); font-size:11px; margin:2px 0 6px; }
+.org { position:relative; display:flex; align-items:center; gap:10px; padding:7px 9px; margin-bottom:6px; border:1px solid var(--line); border-radius:10px; background:var(--card); }
+.org:last-child { margin-bottom:0; }
+.org::before { content:""; position:absolute; left:-15px; top:50%; width:12px; height:2px; background:var(--line); }
+.org .av { width:26px; height:26px; border-radius:8px; flex:none; display:grid; place-items:center; background:var(--accent-soft); color:var(--accent); font-weight:700; font-size:11px; }
+.org .meta { flex:1; min-width:0; }
+.org .h { font-weight:600; font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.org .u { color:var(--mute); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.org .side { flex:none; }
+.orgEmpty { color:var(--mute); font-size:11.5px; margin:8px 0 0 2px; }
+.badge.ready { background:var(--ok-soft); color:var(--ok); }
+
+/* "Xem agent" button icon alignment */
+#show { display:flex; align-items:center; justify-content:center; gap:7px; }

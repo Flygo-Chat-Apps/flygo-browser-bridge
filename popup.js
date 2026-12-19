@@ -1,9 +1,9 @@
-// Status only: connections (one per Flygo server), who is controlling. Logging / interception are set by agents through tools.
+// Status only: the connection to the local Flygo daemon, the organizations it serves, and who is controlling.
+// Logging / interception are set by the agent through tools, not here.
 const $ = (id) => document.getElementById(id);
 const ask = (msg) => chrome.runtime.sendMessage(msg);
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const host = (u) => { try { return new URL(u).host; } catch { return u; } };
-// Same shape as the server's slug, for a preview while typing (the server's answer replaces it).
 const slugify = (t) => String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/gi, 'd').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
 function ago(ts) {
   if (!ts) return '';
@@ -13,14 +13,13 @@ function ago(ts) {
   if (s < 86400) return `${Math.round(s / 3600)} giờ trước`;
   return `${Math.round(s / 86400)} ngày trước`;
 }
+const initial = (s) => (String(s || '').trim()[0] || '?').toUpperCase();
 let editing = false;
 let last = null;
 
 function renderTag(s) {
-  const slugs = editing
-    ? [slugify($('name').value)].filter(Boolean)
-    : [...new Set(Object.values(s.pairings || {}).map((p) => p.slug).filter(Boolean))];
-  $('tag').innerHTML = slugs.length ? `Tag trong chat: ${slugs.map((x) => `<code>@${esc(x)}</code>`).join('')}` : '';
+  const slug = editing ? slugify($('name').value) : (s.daemon?.slug || '');
+  $('tag').innerHTML = slug ? `Tag trong chat: <code>@${esc(slug)}</code>` : '';
 }
 
 function render(s) {
@@ -28,25 +27,23 @@ function render(s) {
   last = s;
   $('ver').textContent = `Phiên bản ${s.version}`;
   const ctl = Object.entries(s.control || {});
-  const servers = s.servers || [];
-  const connecting = servers.some((x) => x.state === 'connecting');
-  const pending = (s.localApp?.choices || []).filter((c) => !c.connected);
+  const d = s.daemon || {};
   let cls = '';
   if (ctl.length) {
     cls = 'ai';
     $('stTitle').textContent = ctl.length > 1 ? `${ctl.length} agent đang điều khiển` : `${ctl[0][1].agent || 'Agent'} đang điều khiển`;
     $('stSub').textContent = 'Trình duyệt đang được AI dùng';
   } else if (s.disabled) { cls = 'bad'; $('stTitle').textContent = 'Đã tạm ngắt'; $('stSub').textContent = 'Agent không dùng được trình duyệt này.'; }
-  else if (s.connected) { cls = 'on'; $('stTitle').textContent = s.connected > 1 ? `Đã kết nối ${s.connected} máy chủ` : 'Đã kết nối'; $('stSub').textContent = 'Agent có thể dùng trình duyệt này'; }
-  else if (servers.length) { cls = connecting ? 'warn' : 'bad'; $('stTitle').textContent = connecting ? 'Đang kết nối…' : 'Mất kết nối'; $('stSub').textContent = s.lastError || 'Đang thử lại…'; }
-  else if (s.localApp?.supported) { cls = 'warn'; $('stTitle').textContent = 'Thấy Flygo Chat trên máy'; $('stSub').textContent = s.lastError || pending.map((c) => host(c.url)).join(' · '); }
-  else { $('stTitle').textContent = 'Chưa kết nối'; $('stSub').textContent = s.lastError || 'Mở Flygo Chat trên máy này để tự kết nối.'; }
+  else if (s.connected) { cls = 'on'; $('stTitle').textContent = 'Đã kết nối'; $('stSub').textContent = 'Agent dùng được trình duyệt này'; }
+  else if (d.state === 'connecting') { cls = 'warn'; $('stTitle').textContent = 'Đang nối…'; $('stSub').textContent = s.lastError || 'Đang bắt tay với daemon…'; }
+  else if (d.state === 'error') { cls = 'bad'; $('stTitle').textContent = 'Lỗi kết nối'; $('stSub').textContent = d.error || s.lastError || 'Đang thử lại…'; }
+  else { cls = 'bad'; $('stTitle').textContent = 'Chưa thấy daemon'; $('stSub').textContent = s.lastError || `Chưa thấy Flygo daemon ở 127.0.0.1:${d.port || 47809}. Mở Flygo trên máy này.`; }
   $('status').className = 'card status ' + cls;
   $('resume').classList.toggle('hidden', !s.disabled);
   $('show').classList.toggle('hidden', !(ctl.length || s.agentTabs));
 
   $('control').classList.toggle('hidden', !ctl.length);
-  $('ctlWho').innerHTML = ctl.map(([srv, c]) => `<div><b>${esc(c.agent || 'agent')}</b>${c.machine ? ` @ ${esc(c.machine)}` : ''}<small>${esc(host(srv))} · ${esc(ago(c.since))}</small></div>`).join('');
+  $('ctlWho').innerHTML = ctl.map(([, c]) => `<div><b>${esc(c.agent || 'agent')}</b>${c.machine ? ` @ ${esc(c.machine)}` : ''}<small>${esc(ago(c.since))}</small></div>`).join('');
 
   const logOn = !!s.net?.logging;
   $('stats').innerHTML = `<span class="pill${s.attached ? ' live' : ''}">Tab <b>${s.attached}</b></span>`
@@ -58,20 +55,30 @@ function render(s) {
   $('nameHint').classList.toggle('hidden', s.nameSource !== 'auto');
   void showUseEmail(s);
 
-  const label = { online: 'Trực tuyến', connecting: 'Đang nối', error: 'Lỗi', offline: 'Tạm ngắt' };
-  $('srvCount').textContent = servers.length || '';
-  $('servers').innerHTML = servers.length
-    ? servers.map((x) => {
-      const h = host(x.server);
-      const who = x.user || '';
-      const when = x.lastAt ? ago(x.lastAt) : x.since ? ago(x.since) : '';
-      const whenTip = x.lastAt ? `Agent dùng lần cuối ${ago(x.lastAt)}` : x.since ? `Nối từ ${ago(x.since)}` : '';
-      const via = x.path ? `<span class="via ${x.path}" title="${x.path === 'p2p' ? 'Nối thẳng WebRTC tới máy chủ' : 'Qua WebSocket (có thể qua proxy/CDN)'}">${x.path === 'p2p' ? 'P2P' : 'WS'}${x.rtt ? ` ${x.rtt} ms` : ''}</span>` : '';
-      return `<div class="srv" title="${esc(x.error || '')}"><div class="av">${esc(h.replace(/^(chat|app)\./, '')[0] || '?')}</div>`
-        + `<div class="meta"><div class="h">${esc(h)}</div><div class="u">${via}${esc(who || 'Chưa có tài khoản')}</div></div>`
-        + `<div class="side"><span class="badge ${x.state}">${label[x.state] || x.state}</span>${when ? `<span class="t" title="${esc(whenTip)}">${esc(when)}</span>` : ''}</div></div>`;
-    }).join('')
-    : '<div class="empty">Chưa có máy chủ nào. Đăng nhập Flygo Chat trên máy này để tự kết nối.</div>';
+  // Daemon (hàng chính) + các tổ chức agent dùng được qua daemon (thụt vào dưới).
+  const dLabel = { online: 'Trực tuyến', connecting: 'Đang nối', error: 'Lỗi', offline: 'Tạm ngắt', down: 'Không thấy' };
+  const dBadge = { online: 'online', connecting: 'connecting', error: 'error', offline: 'error', down: 'error' }[d.state] || 'error';
+  const when = d.lastAt ? ago(d.lastAt) : d.since ? ago(d.since) : '';
+  const whenTip = d.lastAt ? `Agent dùng lần cuối ${ago(d.lastAt)}` : d.since ? `Nối từ ${ago(d.since)}` : '';
+  const lat = d.state === 'online' && d.rtt ? `<span class="lat" title="WebSocket nội bộ (loopback)">WS ${d.rtt} ms</span>` : '';
+  const sub = d.daemonName || `127.0.0.1:${d.port || 47809}`;
+  const orgs = s.orgs || [];
+  const orgRows = orgs.map((o) => {
+    const b = o.current ? '<span class="badge online">Đang dùng</span>' : '<span class="badge ready">Sẵn sàng</span>';
+    const meta = [host(o.host || '') || o.id, o.owner].filter(Boolean).map(esc).join(' · ');
+    return `<div class="org"><div class="av">${esc(initial(o.name || o.id))}</div>`
+      + `<div class="meta"><div class="h">${esc(o.name || o.id)}</div><div class="u">${meta}</div></div>`
+      + `<div class="side">${b}</div></div>`;
+  }).join('');
+  $('daemon').innerHTML = `<div class="daemon" title="${esc(d.error || '')}">`
+    + `<div class="dIc"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></div>`
+    + `<div class="meta"><div class="h">Daemon trên máy này</div><div class="u">${lat}${esc(sub)}</div></div>`
+    + `<div class="side"><span class="badge ${dBadge}">${dLabel[d.state] || d.state}</span>${when ? `<span class="t" title="${esc(whenTip)}">${esc(when)}</span>` : ''}</div></div>`
+    + (d.state === 'online'
+      ? (orgRows
+        ? `<div class="orgWrap"><div class="orgHint">Tổ chức agent dùng được qua daemon:</div>${orgRows}</div>`
+        : '<div class="orgEmpty">Chưa có tổ chức nào qua daemon này.</div>')
+      : '');
 
   const note = s.update ? `Có bản ${esc(s.update.latest_version || 'mới')}${s.update.required ? ' (bắt buộc)' : ''}${s.update.download_url ? ` · <a href="${esc(s.update.download_url)}" target="_blank">tải zip</a>` : ''}` : s.notice?.text ? esc(s.notice.text) : '';
   $('notice').innerHTML = note;
@@ -90,12 +97,7 @@ function render(s) {
   $('vault').innerHTML = saved.map((v) => `<div class="mg"><span title="${esc(v.label)}">${esc(host(v.origin))}</span><button data-origin="${esc(v.origin)}">Xoá</button></div>`).join('');
   for (const b of $('vault').querySelectorAll('button')) b.onclick = async () => render(await ask({ type: 'vault_delete', origin: b.dataset.origin }));
 
-  // Settings: remove a server (recovery), pair servers Flygo Chat knows but this browser skipped, or add one by hand.
-  $('manage').innerHTML = servers.map((x) => `<div class="mg"><span>${esc(host(x.server))}</span><button data-server="${esc(x.server)}">Gỡ</button></div>`).join('');
-  for (const b of $('manage').querySelectorAll('button')) b.onclick = async () => render(await ask({ type: 'logout', server: b.dataset.server }));
-  $('pairApp').classList.toggle('hidden', s.disabled || !pending.length);
-  $('pairAppHint').textContent = pending.length ? `Flygo Chat trên máy còn ${pending.length} máy chủ chưa nối: ${pending.map((c) => host(c.url)).join(', ')}` : '';
-  $('login').classList.toggle('hidden', s.disabled);
+  $('disable').textContent = s.disabled ? 'Nối lại agent' : 'Tạm ngắt agent';
 }
 
 async function refresh() { render(await ask({ type: 'get' })); }
@@ -103,8 +105,19 @@ chrome.runtime.onMessage.addListener((m) => { if (m?.type === 'state') void refr
 $('gear').onclick = () => { const m = $('manual'); m.classList.toggle('hidden'); $('gear').classList.toggle('on', !m.classList.contains('hidden')); };
 $('stop').onclick = async () => render(await ask({ type: 'stop' }));
 $('resume').onclick = async () => render(await ask({ type: 'toggle' }));
+$('disable').onclick = async () => render(await ask({ type: 'toggle' }));
 $('show').onclick = async () => { await ask({ type: 'show_agent' }); window.close(); };
-$('doPairApp').onclick = async () => { const r = await ask({ type: 'pair_local' }); if (r?.error) { $('stSub').textContent = r.error; return; } render(r); };
+$('preview').onclick = async () => render(await ask({ type: 'preview_effect' }));
+
+// Copy the browser name to the clipboard.
+$('copyName').onclick = async () => {
+  const name = (last?.name || $('name').value || '').trim();
+  if (!name) return;
+  try { await navigator.clipboard.writeText(name); } catch { return; }
+  $('copyName').classList.add('ok');
+  setTimeout(() => $('copyName').classList.remove('ok'), 1200);
+};
+
 $('name').onfocus = () => { editing = true; if (last) renderTag(last); };
 $('name').oninput = () => { if (last) renderTag(last); };
 $('name').onblur = async () => {
@@ -114,6 +127,8 @@ $('name').onblur = async () => {
   if (name === last?.name || (!name && last?.nameSource !== 'user')) return last && render(last);
   render(await ask({ type: 'rename', name }));
 };
+$('name').onkeydown = (e) => { if (e.key === 'Enter') e.target.blur(); };
+
 // Email Chrome là quyền tuỳ chọn (không làm Chrome hỏi lại quyền khi cập nhật): chỉ xin khi người dùng bấm.
 async function showUseEmail(s) {
   let has = true;
@@ -125,14 +140,6 @@ $('useEmail').onclick = async () => {
   try { ok = await chrome.permissions.request({ permissions: ['identity.email'] }); } catch {}
   if (ok) render(await ask({ type: 'refresh_name' }));
 };
-$('name').onkeydown = (e) => { if (e.key === 'Enter') e.target.blur(); };
-$('doLogin').onclick = async () => {
-  $('doLogin').disabled = true;
-  const r = await ask({ type: 'login', server: $('server').value });
-  $('doLogin').disabled = false;
-  if (r?.error) { $('stSub').textContent = r.error; return; }
-  $('server').value = '';
-  render(r);
-};
+
 void refresh();
 setInterval(refresh, 2000);

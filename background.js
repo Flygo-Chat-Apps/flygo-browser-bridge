@@ -1,10 +1,11 @@
 // Flygo Browser Bridge: service worker.
-// Exposes this browser to the user's own Flygo AI agents through the Flygo Gateway WebSocket bridge
-// (<server>/__apps/gateway/ws), the way the Playwright MCP Bridge extension does locally: the extension runs chrome.debugger /
-// chrome.tabs calls for a CDP relay (capability "cdp"; Playwright runs on the server) and streams the events back. It also
-// declares the tools it runs itself (network log / rules / download). It connects to EVERY Flygo server it is paired with
-// (Flygo Chat on this machine signed in to several servers → one connection per server that has the bridge); each server's
-// agents work in the tabs they opened.
+// Exposes this browser to the user's own Flygo AI agents through the LOCAL Flygo daemon on this machine, and ONLY that.
+// It never connects out to the internet: it discovers the daemon on loopback (GET http://127.0.0.1:47809/bridge/hello) and
+// opens a WebSocket to ws://127.0.0.1:47809/ws. The extension runs chrome.debugger / chrome.tabs calls for a CDP relay
+// (capability "cdp"; Playwright runs inside the daemon) and streams the events back; it also declares and runs the tools it
+// owns (network log / rules / download / uploads / secrets). The daemon decides which agent may drive this browser (the
+// machine's owner, by that person's v3 permissions) and tells the popup which organizations it serves (welcome.orgs). No
+// person identity leaves the browser; the first hello token (a stable per-profile key) is pinned TOFU by the daemon.
 import { Net, ensureOffscreen } from './net.js';
 import { DECLARED_TOOLS, NET_OPS } from './tools.js';
 import { upload } from './uploads.js';
@@ -26,7 +27,7 @@ const st = {
   blocked: {},          // server url -> true: removed / signed out, don't pair again by itself until the user asks
   disabled: false,      // user pressed "Disconnect"
 };
-const live = { control: {}, lastError: null, update: null, notice: null, localApp: null, pairing: false };
+const live = { control: {}, lastError: null, update: null, notice: null, orgs: [], curOrg: null };
 const conns = new Map();      // server url -> {ws, state, rtt, pingAt, pingTimer, error, since}
 const activity = new Map();   // server url -> last time an agent used this browser through it (popup "last activity")
 const attached = new Set();   // tab ids with the debugger attached (any server)
@@ -39,7 +40,6 @@ let groupId = null;
 let tickTimer = null;
 let partSeq = 0;
 const parts = new Map();
-const norm = (u) => String(u || '').replace(/\/+$/, '');
 
 const loaded = (async () => {
   const s = await chrome.storage.local.get(['extId', 'name', 'pairings', 'servers', 'blocked', 'direct', 'disabled', 'daemonKey', 'named', 'nameSource']);
@@ -424,49 +424,16 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   refreshBadge();
 });
 
-// ------------------------------------------------------------------ Flygo Chat on this machine (pairing only)
-const LOCAL_APP = 'http://127.0.0.1:47800';
-async function localApp() {
-  try {
-    const r = await fetch(`${LOCAL_APP}/flygo/hello`, { signal: AbortSignal.timeout(1500), cache: 'no-store', headers: { 'X-Flygo-Bridge': chrome.runtime.id } });
-    const j = r.ok ? await r.json() : null;
-    if (j?.role !== 'pairing' || !j.server) return null;
-    // Flygo Chat may be signed in to several servers; those with the Gateway bridge can all take this browser.
-    const list = Array.isArray(j.servers) && j.servers.length ? j.servers : [{ url: j.server, current: true }];
-    j.choices = [];
-    for (const x of list) if (x?.url && await hasBridge(norm(x.url))) j.choices.push({ url: norm(x.url), name: x.name || '', current: !!x.current });
-    j.supported = j.choices.length > 0;
-    return j;
-  } catch { return null; }
-}
-const bridgeCache = new Map();
-async function hasBridge(server) {
-  const c = bridgeCache.get(server);
-  if (c && Date.now() - c.at < 10 * 60_000) return c.ok;
-  let ok = false;
-  try {
-    const r = await fetch(`${server}/__apps/gateway/healthz`, { signal: AbortSignal.timeout(5000), cache: 'no-store' });
-    ok = r.ok && (await r.json().catch(() => null))?.ok === true;
-  } catch {}
-  bridgeCache.set(server, { ok, at: Date.now() });
-  return ok;
-}
-
-/** Pair with one server through the Flygo Chat app signed in on this machine (no sign-in needed). */
-async function pairLocal(target) {
-  const r = await fetch(`${LOCAL_APP}/flygo/pair`, {
-    method: 'POST', signal: AbortSignal.timeout(20_000), headers: { 'Content-Type': 'application/json', 'X-Flygo-Bridge': chrome.runtime.id },
-    body: JSON.stringify({ server: target, client: await browserInfo(), replace: st.pairings[target]?.browser_id }),
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok || !j.token || !j.ws_url) throw new Error(j.error || `Flygo Chat từ chối ghép (${r.status})`);
-  const server = norm(j.server);
-  st.pairings[server] = { browser_id: j.client?.id, token: j.token, name: j.client?.name, slug: j.client?.slug };
-  st.servers[server] = { ws_url: j.ws_url, user: j.user || null };
-  delete st.blocked[server];
-  await save();
-  await refreshName();   // vừa biết người dùng Flygo: tên tự đặt có thể tốt hơn
-  live.notice = { text: `Đã kết nối ${new URL(server).host} qua Flygo Chat trên máy này.`, at: Date.now() };
+// Local-daemon only: older versions also reached out to remote Flygo servers (Flygo Chat pairing on 127.0.0.1:47800 and
+// OIDC sign-in). Those paths are gone — this build connects to the on-machine daemon and nothing else.
+const isDaemon = (server) => /^http:\/\/127\.0\.0\.1:\d+$/.test(server);
+/** Forget any remote server left in storage from an older (multi-server) version. */
+function pruneRemote() {
+  let changed = false;
+  for (const s of Object.keys(st.servers)) if (!isDaemon(s)) { delete st.servers[s]; changed = true; }
+  for (const s of Object.keys(st.pairings)) if (!isDaemon(s)) { delete st.pairings[s]; changed = true; }
+  for (const s of [...conns.keys()]) if (!isDaemon(s)) closeConn(s, 'local-only');
+  if (changed) void save();
 }
 
 // ------------------------------------------------------------------ Flygo daemon on this machine (same-machine control)
@@ -484,7 +451,7 @@ async function daemonDiscover() {
       const r = await fetch(`${origin}/bridge/hello`, { signal: AbortSignal.timeout(1200), cache: 'no-store', headers: { 'X-Flygo-Bridge': chrome.runtime.id } });
       d = r.ok ? await r.json() : null;
     } catch {}
-    if (!d?.daemon || !d.ws_url) continue;
+    if (!d?.daemon || !d.ws_url) { delete st.servers[origin]; continue; }   // daemon down: drop so the connection closes
     // Kept in memory only (re-discovered each tick); the existing connect() loop picks it up.
     st.servers[origin] = { ws_url: d.ws_url, user: d.name ? { name: d.name } : null, daemon: true };
     st.pairings[origin] = { ...st.pairings[origin], token: st.daemonKey, name: st.name || st.pairings[origin]?.name };
@@ -502,31 +469,22 @@ function closeConn(server, reason) {
   rtcClose(c);
   try { c.ws?.close(1000, reason); } catch {}
   delete live.control[server];
+  live.orgs = []; live.curOrg = null;
   void detachAll(server);
 }
 
 async function tick() {
   await loaded;
   if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+  pruneRemote();   // chỉ nối daemon cùng máy; quên mọi máy chủ ngoài còn sót từ bản cũ
   await refreshName();
-  if (st.disabled) { for (const s of [...conns.keys()]) closeConn(s, 'disabled'); return render(); }
+  if (st.disabled) { for (const s of [...conns.keys()]) closeConn(s, 'disabled'); render(); tickTimer = setTimeout(() => void tick(), 5000); return; }
   await daemonDiscover();   // Flygo daemon cùng máy: tự nối, không cần đăng nhập
   for (const [server, info] of Object.entries(st.servers)) {
     if (!conns.has(server) && info?.ws_url && st.pairings[server]?.token) connect(server);
   }
-  // Flygo Chat on this machine: pair with every signed-in server that has the bridge and isn't connected yet.
-  const app = await localApp();
-  live.localApp = app;
-  if (app?.supported && !live.pairing) {
-    live.pairing = true;
-    try {
-      for (const c of app.choices) {
-        if (st.servers[c.url] || st.blocked[c.url]) continue;
-        try { await pairLocal(c.url); connect(c.url); }
-        catch (e) { live.lastError = `${new URL(c.url).host}: ${String(e?.message || e)}`; }
-      }
-    } finally { live.pairing = false; }
-  }
+  // Daemon biến mất (tắt / đổi cổng): đóng kết nối tương ứng.
+  for (const s of [...conns.keys()]) if (!st.servers[s]) closeConn(s, 'daemon gone');
   render();
   tickTimer = setTimeout(() => void tick(), conns.size ? 30_000 : 5000);
 }
@@ -559,11 +517,11 @@ function connect(server) {
     if (c.pingTimer) clearInterval(c.pingTimer);
     rtcClose(c);
     delete live.control[server];
+    live.orgs = []; live.curOrg = null;
     void detachAll(server);
     if (ev.code === 4401 || ev.code === 4403) {
-      // Removed from the account: forget this server, don't pair it again by itself.
-      delete st.servers[server]; delete st.pairings[server]; st.blocked[server] = true; void save();
-      live.lastError = `${new URL(server).host}: đã bị gỡ khỏi tài khoản.`;
+      // Daemon rejected the handshake (token đã đổi, hoặc extension không được phép). Giữ để thử lại; chỉ báo lỗi.
+      live.lastError = 'Daemon từ chối kết nối (token đã đổi hoặc extension chưa được cho phép).';
     }
     render();
     setTimeout(() => void tick(), 3000 + Math.random() * 3000);
@@ -649,10 +607,13 @@ function onFlygo(c, m) {
         else if (st.nameSource === 'auto' && k.name !== st.name && !c.nameSynced) { c.nameSynced = true; sendTo(c, { t: 'rename', name: st.name }); }
         void save();
       }
+      live.orgs = Array.isArray(m.orgs) ? m.orgs : [];   // tổ chức daemon này phục vụ cho chủ máy
       if (m.latest_version && newer(m.latest_version, VERSION)) live.update = { latest_version: m.latest_version, download_url: m.download_url };
       if (m.rtc) { c.rtcOffer = m.rtc; void rtcStart(c, m.rtc.ice_servers); }
       break;
     }
+    case 'orgs': live.orgs = Array.isArray(m.orgs) ? m.orgs : []; break;   // daemon báo danh sách org thay đổi
+    case 'org': live.curOrg = m.org ? { id: m.org, name: m.name } : null; break;   // org agent đang dùng
     case 'rtc_answer': if (c.rtc && rtcPort) rtcPort.postMessage({ op: 'answer', id: c.server, sdp: m.sdp }); return;
     case 'rtc_cand': if (c.rtc && rtcPort) rtcPort.postMessage({ op: 'cand', id: c.server, candidate: m.candidate, mid: m.mid }); return;
     case 'renamed':
@@ -702,20 +663,22 @@ function refreshBadge() {
 
 async function snapshot() {
   await loaded;
-  const servers = Object.entries(st.servers).map(([server, info]) => {
-    const c = conns.get(server);
-    const state = !c ? (st.disabled ? 'offline' : 'error') : c.state === 'open' ? 'online' : c.error ? 'error' : 'connecting';
-    return { server, user: info?.user || null, state, rtt: c?.rtt ?? null, error: c?.error ?? null, slug: st.pairings[server]?.slug || null,
-      since: c?.since ?? null, lastAt: activity.get(server) ?? null, path: c?.state === 'open' ? (c.dc ? 'p2p' : 'ws') : null };
-  });
+  const origin = Object.keys(st.servers).find((s) => st.servers[s]?.daemon) || null;
+  const c = origin ? conns.get(origin) : null;
+  const state = st.disabled ? 'offline' : !origin ? 'down' : !c ? 'connecting' : c.state === 'open' ? 'online' : c.error ? 'error' : 'connecting';
+  const cur = live.curOrg?.id || null;
   return {
-    version: VERSION, name: st.name, nameSource: st.nameSource, disabled: st.disabled, connected: openConns().length, servers,
-    pairings: Object.fromEntries(Object.entries(st.pairings).map(([k, v]) => [k, { name: v.name, slug: v.slug, browser_id: v.browser_id }])),
+    version: VERSION, name: st.name, nameSource: st.nameSource, disabled: st.disabled,
+    connected: openConns().length > 0,
+    daemon: {
+      up: !!origin, state, port: origin ? (Number(new URL(origin).port) || DAEMON_PORTS[0]) : DAEMON_PORTS[0],
+      slug: origin ? (st.pairings[origin]?.slug || null) : null, daemonName: origin ? (st.servers[origin]?.user?.name || null) : null,
+      rtt: c?.rtt ?? null, since: c?.since ?? null, lastAt: origin ? (activity.get(origin) ?? null) : null, error: c?.error ?? null,
+    },
+    orgs: (live.orgs || []).map((o) => ({ id: o.id, name: o.name, host: o.host, owner: o.owner, current: !!(cur && o.id === cur) })),
     control: live.control, attached: attached.size, agentTabs: agentTabs.size, lastError: live.lastError,
     secrets: { pending: pendingList(), saved: await vaultList().catch(() => []) },
     update: live.update, notice: live.notice && Date.now() - live.notice.at < 60_000 ? live.notice : null, net: await net.summary(),
-    localApp: live.localApp ? { server: live.localApp.server, user: live.localApp.user, supported: !!live.localApp.supported,
-      choices: (live.localApp.choices || []).map((c) => ({ ...c, connected: !!st.servers[c.url] })) } : null,
   };
 }
 function render() { refreshBadge(); chrome.runtime.sendMessage({ type: 'state' }).catch(() => {}); }
@@ -742,56 +705,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         return snapshot();
       }
       case 'toggle': st.disabled = !st.disabled; await save(); if (st.disabled) { for (const s of [...conns.keys()]) closeConn(s, 'disabled'); await detachAll(); } void tick(); return snapshot();
-      case 'login': await login(String(msg.server || '')); void tick(); return snapshot();
-      case 'logout': {
-        // msg.server: one server; none: all.
-        const list = msg.server ? [norm(msg.server)] : Object.keys(st.servers);
-        for (const s of list) { closeConn(s, 'logout'); delete st.servers[s]; delete st.pairings[s]; st.blocked[s] = true; }
-        await save(); render(); return snapshot();
-      }
       case 'show_agent': await showAgentTab(null); return snapshot();
       case 'vault_delete': await vaultDelete(String(msg.origin || '')); return snapshot();
-      case 'pair_local': {
-        live.localApp = await localApp();
-        const list = msg.server ? [norm(msg.server)] : (live.localApp?.choices || []).map((c) => c.url).filter((u) => !st.servers[u]);
-        for (const s of list) { delete st.blocked[s]; await pairLocal(s); }
-        void tick(); return snapshot();
-      }
     }
   })().then(reply, (e) => reply({ error: String(e?.message || e) }));
   return true;
 });
-
-// ------------------------------------------------------------------ sign in to a server directly (no Flygo Chat on this machine)
-async function login(serverInput) {
-  let server = serverInput.trim().replace(/\/+$/, '');
-  if (!/^https?:\/\//.test(server)) server = `https://${server}`;
-  const u = new URL(server);
-  if (u.protocol !== 'https:') throw new Error('Máy chủ phải dùng https');
-  server = u.origin;
-  const verifier = randomId() + randomId();
-  const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
-  const state = randomId();
-  const redirect = chrome.identity.getRedirectURL('cb');
-  const start = `${server}/__apps/gateway/login?${new URLSearchParams({ redirect_uri: redirect, code_challenge: challenge, state })}`;
-  const back = new URL(await chrome.identity.launchWebAuthFlow({ url: start, interactive: true }));
-  if (back.searchParams.get('state') !== state) throw new Error('Sai trạng thái đăng nhập');
-  if (back.searchParams.get('error')) throw new Error(back.searchParams.get('error'));
-  const r = await fetch(`${server}/__apps/gateway/api/pair-code`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code: back.searchParams.get('code'), code_verifier: verifier, client: { type: 'extension', kind: 'browser', ...(await browserInfo()) }, replace: st.pairings[server]?.browser_id }),
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok || !j.token) throw new Error(j.error || `Đăng nhập không được (${r.status})`);
-  const k = j.client || j.browser;
-  st.pairings[server] = { browser_id: k.id, token: j.token, name: k.name, slug: k.slug };
-  st.servers[server] = { ws_url: j.ws_url, user: j.user?.name || null };
-  delete st.blocked[server];
-  await save();
-  await refreshName();
-  live.notice = { text: `Đã đăng nhập ${u.host}${j.user?.name ? ` (${j.user.name})` : ''}.`, at: Date.now() };
-}
-function b64url(bytes) { return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
 
 // ------------------------------------------------------------------ lifecycle
 chrome.alarms.create('tick', { periodInMinutes: 0.5 });

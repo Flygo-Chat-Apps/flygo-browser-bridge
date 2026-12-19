@@ -104,3 +104,37 @@ test('tên đổi từ phía Flygo (agent/quản trị) được giữ, không b
   await env.ask({ type: 'refresh_name' });
   expect(env.store.name).toBe('Máy Ba');
 });
+
+test('welcome.orgs: popup liệt kê tổ chức daemon phục vụ; {t:"org"} đánh dấu đang dùng; {t:"orgs"} cập nhật', async () => {
+  const env = await boot();
+  const ws = env.sockets.at(-1);
+  ws.onmessage({ data: JSON.stringify({ t: 'welcome', client: { id: 'b1', name: 'Chrome · macOS', slug: 'chrome-macos' },
+    orgs: [{ id: 'flygo.vn', name: 'Flygo', host: 'https://chat.flygo.vn', owner: 'Ba' },
+           { id: 'dnd-global.com', name: 'DND', host: 'https://chat.dnd-global.com', owner: 'Ba' }], rtc: null }) });
+  await flush();
+  let s = await env.ask({ type: 'get' });
+  expect(s.orgs.map((o) => o.id)).toEqual(['flygo.vn', 'dnd-global.com']);
+  expect(s.orgs.every((o) => o.current === false)).toBe(true);
+  // daemon báo org đang dùng
+  ws.onmessage({ data: JSON.stringify({ t: 'org', org: 'flygo.vn', name: 'Flygo' }) });
+  await flush();
+  s = await env.ask({ type: 'get' });
+  expect(s.orgs.find((o) => o.id === 'flygo.vn').current).toBe(true);
+  // push danh sách org mới
+  ws.onmessage({ data: JSON.stringify({ t: 'orgs', orgs: [{ id: 'flygo.vn', name: 'Flygo', host: 'https://chat.flygo.vn', owner: 'Ba' }] }) });
+  await flush();
+  s = await env.ask({ type: 'get' });
+  expect(s.orgs.map((o) => o.id)).toEqual(['flygo.vn']);
+});
+
+test('chỉ nối daemon local: quên máy chủ ngoài còn sót từ bản cũ', async () => {
+  const env = await boot({ stored: { servers: { 'https://chat.flygo.vn': { ws_url: 'wss://chat.flygo.vn/__apps/gateway/ws', user: 'Ba' } },
+    pairings: { 'https://chat.flygo.vn': { token: 'x', slug: 's' } } } });
+  await flush();
+  const s = await env.ask({ type: 'get' });
+  // không còn khái niệm servers ngoài trong snapshot; chỉ có daemon
+  expect(s.daemon).toBeTruthy();
+  expect(env.store.servers['https://chat.flygo.vn']).toBeUndefined();
+  // chỉ mở socket tới daemon loopback
+  expect(env.sockets.every((w) => String(w.url).includes('127.0.0.1:47809'))).toBe(true);
+});
